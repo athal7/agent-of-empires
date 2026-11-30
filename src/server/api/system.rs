@@ -3592,42 +3592,6 @@ mod tests {
     use axum::body::to_bytes;
     use std::collections::HashMap;
 
-    /// Waits for `op` to reach the pause in `slot`. If `op` answers first or the deadline
-    /// passes, the pause's sender would never be dropped, so clear the slot and fail with
-    /// what `op` did instead of hanging.
-    async fn reach_checkpoint<T: std::fmt::Debug>(
-        slot: &std::sync::Mutex<Option<ProfileCommitPause>>,
-        checkpoint: tokio::sync::oneshot::Receiver<()>,
-        op: &mut tokio::task::JoinHandle<T>,
-    ) -> anyhow::Result<()> {
-        let failure = tokio::select! {
-            reached = checkpoint => return Ok(reached?),
-            answered = &mut *op => format!("the op answered before its checkpoint: {answered:?}"),
-            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
-                "the op never reached its checkpoint".to_string()
-            }
-        };
-        *slot.lock().unwrap() = None;
-        anyhow::bail!(failure)
-    }
-
-    #[tokio::test]
-    async fn reach_checkpoint_fails_with_the_op_result_when_it_answers_first() {
-        let (entered, checkpoint) = tokio::sync::oneshot::channel();
-        let (_resume, paused) = std::sync::mpsc::channel();
-        let slot = std::sync::Mutex::new(Some(ProfileCommitPause {
-            profile: "work".into(),
-            entered,
-            resume: paused,
-        }));
-        let mut op = tokio::spawn(async { "answered" });
-        let error = reach_checkpoint(&slot, checkpoint, &mut op)
-            .await
-            .unwrap_err();
-        assert!(error.to_string().contains("answered"), "{error}");
-        assert!(slot.lock().unwrap().is_none());
-    }
-
     #[tokio::test]
     #[serial_test::serial]
     async fn cancelled_catalogue_waiter_cannot_abandon_rename_adoption() -> anyhow::Result<()> {
@@ -3667,7 +3631,13 @@ mod tests {
                 },
             },
         ));
-        reach_checkpoint(&PROFILE_COMMIT_PAUSE, committed, &mut requester).await?;
+        reach_checkpoint(
+            &PROFILE_COMMIT_PAUSE,
+            committed,
+            &mut requester,
+            "the rename",
+        )
+        .await;
         assert!(root.join("profiles/renamed").is_dir());
         assert!(!root.join("profiles/source").exists());
         requester.abort();
@@ -5143,7 +5113,13 @@ command = "zzplain"
                 let state = state.clone();
                 async move { put_default_model(&state, "work", "claude", "m").await }
             });
-            reach_checkpoint(&AGENT_DEFAULT_MODEL_CHECKED, checked, &mut put).await?;
+            reach_checkpoint(
+                &AGENT_DEFAULT_MODEL_CHECKED,
+                checked,
+                &mut put,
+                "the default-model put",
+            )
+            .await;
             let put = if cancelled {
                 put.abort();
                 assert!(put.await.unwrap_err().is_cancelled(), "{name}");
@@ -5266,10 +5242,10 @@ command = "zzplain"
 
     /// Waits for `op` to signal `entered` from `slot`'s pause. If `op` answers first, or never
     /// gets there, it clears the slot and fails with what `op` answered instead of hanging.
-    async fn reach_checkpoint(
+    async fn reach_checkpoint<T: std::fmt::Debug>(
         slot: &std::sync::Mutex<Option<ProfileCommitPause>>,
         entered: tokio::sync::oneshot::Receiver<()>,
-        op: &mut tokio::task::JoinHandle<axum::response::Response>,
+        op: &mut tokio::task::JoinHandle<T>,
         what: &str,
     ) {
         let answered = tokio::select! {
@@ -5284,16 +5260,7 @@ command = "zzplain"
         };
         slot.lock().unwrap().take();
         match answered {
-            Some(Ok(answer)) => {
-                let status = answer.status();
-                let body = axum::body::to_bytes(answer.into_body(), usize::MAX)
-                    .await
-                    .unwrap_or_default();
-                panic!(
-                    "{what} answered {status} before its checkpoint: {}",
-                    String::from_utf8_lossy(&body)
-                );
-            }
+            Some(Ok(answer)) => panic!("{what} answered before its checkpoint: {answer:?}"),
             Some(Err(e)) => panic!("{what} ended before its checkpoint: {e}"),
             None => panic!("{what} never reached its checkpoint"),
         }
@@ -5607,7 +5574,13 @@ command = "zzplain"
             let state = state.clone();
             async move { put_default_model(&state, "work", "claude", "m").await }
         });
-        reach_checkpoint(&AGENT_DEFAULT_MODEL_READ, read, &mut put).await?;
+        reach_checkpoint(
+            &AGENT_DEFAULT_MODEL_READ,
+            read,
+            &mut put,
+            "the default-model put",
+        )
+        .await;
         set_machine_acp_defaults(json!({"claude": {"model": "p", "pin_model": true}}));
         resume.send(())?;
         let (status, _, body) = put.await?;
