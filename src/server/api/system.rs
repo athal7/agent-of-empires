@@ -5240,9 +5240,29 @@ command = "zzplain"
         Ok(())
     }
 
+    trait CheckpointAnswer {
+        async fn describe(self) -> String;
+    }
+
+    impl CheckpointAnswer for axum::response::Response {
+        async fn describe(self) -> String {
+            let status = self.status();
+            let body = axum::body::to_bytes(self.into_body(), usize::MAX)
+                .await
+                .unwrap_or_default();
+            format!("{status}: {}", String::from_utf8_lossy(&body))
+        }
+    }
+
+    impl CheckpointAnswer for (StatusCode, Option<String>, serde_json::Value) {
+        async fn describe(self) -> String {
+            format!("{self:?}")
+        }
+    }
+
     /// Waits for `op` to signal `entered` from `slot`'s pause. If `op` answers first, or never
     /// gets there, it clears the slot and fails with what `op` answered instead of hanging.
-    async fn reach_checkpoint<T: std::fmt::Debug>(
+    async fn reach_checkpoint<T: CheckpointAnswer>(
         slot: &std::sync::Mutex<Option<ProfileCommitPause>>,
         entered: tokio::sync::oneshot::Receiver<()>,
         op: &mut tokio::task::JoinHandle<T>,
@@ -5260,7 +5280,10 @@ command = "zzplain"
         };
         slot.lock().unwrap().take();
         match answered {
-            Some(Ok(answer)) => panic!("{what} answered before its checkpoint: {answer:?}"),
+            Some(Ok(answer)) => panic!(
+                "{what} answered before its checkpoint: {}",
+                answer.describe().await
+            ),
             Some(Err(e)) => panic!("{what} ended before its checkpoint: {e}"),
             None => panic!("{what} never reached its checkpoint"),
         }
