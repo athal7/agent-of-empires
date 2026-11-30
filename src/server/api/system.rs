@@ -3592,6 +3592,42 @@ mod tests {
     use axum::body::to_bytes;
     use std::collections::HashMap;
 
+    /// Waits for `op` to reach the pause in `slot`. If `op` answers first or the deadline
+    /// passes, the pause's sender would never be dropped, so clear the slot and fail with
+    /// what `op` did instead of hanging.
+    async fn reach_checkpoint<T: std::fmt::Debug>(
+        slot: &std::sync::Mutex<Option<ProfileCommitPause>>,
+        checkpoint: tokio::sync::oneshot::Receiver<()>,
+        op: &mut tokio::task::JoinHandle<T>,
+    ) -> anyhow::Result<()> {
+        let failure = tokio::select! {
+            reached = checkpoint => return Ok(reached?),
+            answered = &mut *op => format!("the op answered before its checkpoint: {answered:?}"),
+            () = tokio::time::sleep(std::time::Duration::from_secs(10)) => {
+                "the op never reached its checkpoint".to_string()
+            }
+        };
+        *slot.lock().unwrap() = None;
+        anyhow::bail!(failure)
+    }
+
+    #[tokio::test]
+    async fn reach_checkpoint_fails_with_the_op_result_when_it_answers_first() {
+        let (entered, checkpoint) = tokio::sync::oneshot::channel();
+        let (_resume, paused) = std::sync::mpsc::channel();
+        let slot = std::sync::Mutex::new(Some(ProfileCommitPause {
+            profile: "work".into(),
+            entered,
+            resume: paused,
+        }));
+        let mut op = tokio::spawn(async { "answered" });
+        let error = reach_checkpoint(&slot, checkpoint, &mut op)
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("answered"), "{error}");
+        assert!(slot.lock().unwrap().is_none());
+    }
+
     #[tokio::test]
     #[serial_test::serial]
     async fn cancelled_catalogue_waiter_cannot_abandon_rename_adoption() -> anyhow::Result<()> {
@@ -3622,7 +3658,7 @@ mod tests {
             entered,
             resume: paused,
         });
-        let requester = tokio::spawn(commit_profile(
+        let mut requester = tokio::spawn(commit_profile(
             state.clone(),
             crate::daemon::ProfileMutation::Rename {
                 name: "source".into(),
@@ -3631,7 +3667,7 @@ mod tests {
                 },
             },
         ));
-        committed.await?;
+        reach_checkpoint(&PROFILE_COMMIT_PAUSE, committed, &mut requester).await?;
         assert!(root.join("profiles/renamed").is_dir());
         assert!(!root.join("profiles/source").exists());
         requester.abort();
@@ -5103,11 +5139,11 @@ command = "zzplain"
                 entered,
                 resume: paused,
             });
-            let put = tokio::spawn({
+            let mut put = tokio::spawn({
                 let state = state.clone();
                 async move { put_default_model(&state, "work", "claude", "m").await }
             });
-            checked.await?;
+            reach_checkpoint(&AGENT_DEFAULT_MODEL_CHECKED, checked, &mut put).await?;
             let put = if cancelled {
                 put.abort();
                 assert!(put.await.unwrap_err().is_cancelled(), "{name}");
@@ -5567,11 +5603,11 @@ command = "zzplain"
             entered,
             resume: paused,
         });
-        let put = tokio::spawn({
+        let mut put = tokio::spawn({
             let state = state.clone();
             async move { put_default_model(&state, "work", "claude", "m").await }
         });
-        read.await?;
+        reach_checkpoint(&AGENT_DEFAULT_MODEL_READ, read, &mut put).await?;
         set_machine_acp_defaults(json!({"claude": {"model": "p", "pin_model": true}}));
         resume.send(())?;
         let (status, _, body) = put.await?;
