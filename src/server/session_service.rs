@@ -3896,16 +3896,24 @@ mod tests {
         let storage = crate::session::Storage::new_unwatched("default")?;
         let state = crate::server::test_support::build_test_app_state(Vec::new());
         crate::server::test_support::refresh_canonical_metadata_for_test(&state).await;
-        // The session below starts this process's private tmux server, which outlives the process.
-        struct PrivateServer;
-        impl Drop for PrivateServer {
+        // The session below starts a tmux server that outlives the process, so give it a socket
+        // of its own and kill only that, leaving sessions of other tests in a shared test server.
+        let socket = home.path().join("on-launch.sock");
+        let _environment = crate::session::test_support::EnvGuard::set(&[(
+            crate::tmux::TMUX_SOCKET_ENV,
+            socket.as_os_str(),
+        )]);
+        struct PrivateServer<'a>(&'a std::path::Path);
+        impl Drop for PrivateServer<'_> {
             fn drop(&mut self) {
-                let _ = crate::tmux::run_tmux_command_with_timeout(
-                    crate::tmux::tmux_query_command().arg("kill-server"),
-                );
+                let _ = std::process::Command::new("tmux")
+                    .arg("-S")
+                    .arg(self.0)
+                    .arg("kill-server")
+                    .output();
             }
         }
-        let _server = PrivateServer;
+        let _server = PrivateServer(&socket);
         let mut spec = test_spec();
         spec.scratch = true;
         spec.view = crate::session::View::Terminal;
